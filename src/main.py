@@ -149,3 +149,143 @@ def load_scenarios(path: Path) -> list[Scenario]:
         raise ValueError("Файл не содержит данных.")
     return [_make_scenario(r, i) for i, r in enumerate(rows, start=1)]
 
+# =========================
+# Вывод
+# =========================
+def print_metrics(title: str, m: QueueMetrics) -> None:
+    print(title)
+    print(f"  ρ (загрузка)                    = {m.rho:.4f}")
+    print(f"  P0 (вероятность простоя)        = {m.p_idle:.4f}")
+    print(f"  P(ожидания)                     = {m.p_wait:.4f}")
+    print(f"  L  (заявок в системе)           = {m.L:.4f}")
+    print(f"  Lq (заявок в очереди)           = {m.Lq:.4f}")
+    print(f"  W  (время пребывания)           = {m.W * 1000:.4f} мс")
+    print(f"  Wq (время ожидания)             = {m.Wq * 1000:.4f} мс")
+
+
+def fmt_prob(p: float) -> str:
+    """Вероятность: обычная запись, а для очень малых значений — экспоненциальная."""
+    return f"{p:.6f}" if p >= 1e-4 else f"{p:.2e}"
+
+
+def print_table(rows: list[list[str]], headers: list[str]) -> None:
+    widths = [max(len(x) for x in col) for col in zip(headers, *rows)]
+
+    def fmt(values: list[str]) -> str:
+        return " | ".join(v.ljust(w) for v, w in zip(values, widths))
+
+    print(fmt(headers))
+    print("-+-".join("-" * w for w in widths))
+    for r in rows:
+        print(fmt(r))
+
+
+def analyse(sc: Scenario, max_miss: float, min_avail: float) -> list[str]:
+    """Печатает отчёт по сценарию, возвращает строку итоговой таблицы."""
+    q, rel = sc.queue, sc.reliability
+    t = sc.deadline_ms / 1000
+    print("=" * 68)
+    print(f"Сценарий: {sc.name}")
+    print(f"λ = {q.lam:g} 1/с, μ = {q.mu:g} 1/с, n = {q.n}, "
+          f"дедлайн ожидания = {sc.deadline_ms:g} мс")
+    print("=" * 68)
+
+    summary = [sc.name]
+    blocks = [("Шина M/M/1 (один канал)", 1)]
+    if q.n > 1:
+        blocks.append((f"Шина M/M/{q.n} (каналов: {q.n})", q.n))
+    for title, n in blocks:
+        r = rho(q.lam, q.mu, n)
+        print(f"\n{title}")
+        if r >= 1:
+            print(f"  ρ = {r:.4f} >= 1 -> система НЕУСТОЙЧИВА, очередь растёт "
+                  f"неограниченно, характеристики не определены")
+            summary += [f"{r:.3f}", "—", "—"]
+            continue
+        m = mm1_metrics(q.lam, q.mu) if n == 1 else mmn_metrics(q.lam, q.mu, n)
+        print_metrics("  Характеристики:", m)
+        miss = wait_exceeds(q.lam, q.mu, n, t)
+        verdict = "допустима" if miss <= max_miss else "ПРЕВЫШАЕТ допустимую"
+        label = f"P(Wq > {sc.deadline_ms:g} мс)"
+        print(f"  {label.ljust(32)}= {fmt_prob(miss)} -> {verdict}"
+              f" (порог {max_miss:g})")
+        summary += [f"{r:.3f}", f"{m.Wq * 1000:.3f}", fmt_prob(miss)]
+
+    a = availability(rel.mtbf, rel.mttr)
+    downtime = (1 - a) * 8760
+    print("\nНадёжность шины")
+    print(f"  MTBF = {rel.mtbf:g} ч, MTTR = {rel.mttr:g} ч")
+    print(f"  A = MTBF / (MTBF + MTTR)        = {a:.6f}")
+    print(f"  Простой за год                  = {downtime:.2f} ч")
+    print("  Заключение: " + ("готовность достаточна" if a >= min_avail
+                              else "готовность НЕДОСТАТОЧНА") +
+          f" (требуется A >= {min_avail:g})")
+    summary.append(f"{a:.5f}")
+    print()
+    return summary
+
+
+def plot_png(sc: Scenario, path: Path) -> None:
+    """Сохраняет график Wq(λ) для M/M/1 и M/M/n (требуется matplotlib)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    q = sc.queue
+    fig, ax = plt.subplots(figsize=(8, 4.2))
+    for n, color in ((1, "#C00000"), (q.n, "#4472C4")):
+        if n == 1 and q.n == 1:
+            color = "#4472C4"
+        top = 0.98 * n * q.mu
+        lams = [top * i / 400 for i in range(1, 401)]
+        wq = [erlang_c(x, q.mu, n) / (n * q.mu - x) * 1000 for x in lams]
+        ax.plot(lams, wq, color=color, label=f"M/M/{n}")
+        if n == 1 and q.n > 1:
+            ax.axvline(q.mu, color=color, ls=":", lw=1)
+    ax.axvline(q.lam, color="gray", ls="--", lw=1, label=f"λ = {q.lam:g} 1/с")
+    ax.axhline(sc.deadline_ms, color="green", ls="--", lw=1,
+               label=f"дедлайн {sc.deadline_ms:g} мс")
+    ax.set_ylim(0, 4 * sc.deadline_ms)
+    ax.set_xlabel("Интенсивность потока λ, 1/с")
+    ax.set_ylabel("Среднее время ожидания Wq, мс")
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=200)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Практическая №5: СМО (M/M/1, M/M/n) и надёжность. Вариант: шина")
+    parser.add_argument("-i", "--input", type=Path, required=True,
+                        help="CSV-файл с параметрами сценариев")
+    parser.add_argument("--max-miss", type=float, default=0.01,
+                        help="допустимая вероятность P(Wq > дедлайна), по умолчанию 0.01")
+    parser.add_argument("--min-avail", type=float, default=0.999,
+                        help="требуемый коэффициент готовности, по умолчанию 0.999")
+    parser.add_argument("--png", type=Path,
+                        help="сохранить график Wq(λ) для первого сценария в PNG")
+    args = parser.parse_args()
+
+    if not (0 <= args.max_miss <= 1):
+        parser.error("--max-miss должен быть в диапазоне [0, 1]")
+    if not (0 < args.min_avail <= 1):
+        parser.error("--min-avail должен быть в диапазоне (0, 1]")
+    scenarios = load_scenarios(args.input)
+    rows = [analyse(sc, args.max_miss, args.min_avail) for sc in scenarios]
+
+    n = max(sc.queue.n for sc in scenarios)
+    headers = ["Сценарий", "ρ(1)", "Wq(1)", "P(1)"]
+    if n > 1:
+        headers += [f"ρ({n})", f"Wq({n})", f"P({n})"]
+    print("Сводная таблица (Wq — среднее время ожидания, мс; "
+          "P — вероятность превысить дедлайн)")
+    print_table(rows, headers + ["A"])
+    if args.png:
+        plot_png(scenarios[0], args.png)
+        print(f"\nPNG сохранён: {args.png}")
+
+
+if __name__ == "__main__":
+    main()
