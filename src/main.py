@@ -102,3 +102,38 @@ def mmn_metrics(lam: float, mu: float, n: int) -> QueueMetrics:
     wq = c / (n * mu - lam)
     return QueueMetrics(rho=r, p_idle=p0, p_wait=c, L=lq + a, Lq=lq,
                         W=wq + 1 / mu, Wq=wq)
+
+def availability(mtbf: float, mttr: float) -> float:
+    """Коэффициент готовности A = MTBF / (MTBF + MTTR)."""
+    return mtbf / (mtbf + mttr)
+
+
+def wait_exceeds(lam: float, mu: float, n: int, t: float) -> float:
+    """P(Wq > t) = C(n, a) · exp(-(nμ - λ)·t); для n = 1 это ρ·exp(-(μ - λ)·t)."""
+    return erlang_c(lam, mu, n) * math.exp(-(n * mu - lam) * t)
+
+
+# =========================
+# Ввод данных
+# =========================
+def _make_scenario(row: dict, idx: int) -> Scenario:
+    try:
+        sc = Scenario(
+            name=str(row["scenario"]).strip(),
+            queue=QueueParams(float(row["lam"]), float(row["mu"]), int(row["n"])),
+            reliability=ReliabilityParams(float(row["mtbf"]), float(row["mttr"])),
+            deadline_ms=float(row["deadline_ms"]),
+        )
+    except KeyError as e:
+        raise ValueError(f"В строке #{idx} нет обязательного столбца: {e}") from e
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"В строке #{idx} некорректное число: {e}") from e
+    values = (sc.queue.lam, sc.queue.mu, sc.queue.n, sc.reliability.mtbf,
+              sc.reliability.mttr, sc.deadline_ms)
+    if any(not math.isfinite(float(v)) for v in values):
+        raise ValueError(f"В строке #{idx} ('{sc.name}') параметры должны быть конечными числами")
+    if any(v <= 0 for v in values):
+        raise ValueError(f"В строке #{idx} ('{sc.name}') все параметры должны быть > 0")
+    if sc.queue.n < 1:
+        raise ValueError(f"В строке #{idx} ('{sc.name}') число каналов n должно быть целым >= 1")
+    return sc
