@@ -137,3 +137,15 @@ def _make_scenario(row: dict, idx: int) -> Scenario:
     if sc.queue.n < 1:
         raise ValueError(f"В строке #{idx} ('{sc.name}') число каналов n должно быть целым >= 1")
     return sc
+def load_scenarios(path: Path) -> list[Scenario]:
+    """Читает сценарии из CSV (заголовок: scenario,lam,mu,n,mtbf,mttr,deadline_ms)."""
+    if not path.exists():
+        raise FileNotFoundError(f"Файл не найден: {path}")
+    if path.suffix.lower() != ".csv":
+        raise ValueError("Поддерживаются только файлы .csv")
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        raise ValueError("Файл не содержит данных.")
+    return [_make_scenario(r, i) for i, r in enumerate(rows, start=1)]
+
